@@ -1,0 +1,638 @@
+
+#include <Servo.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <string.h>
+
+// =====================================
+// LCD 1 - HARDWARE I2C (A4, A5)
+// =====================================
+
+LiquidCrystal_I2C lcd1(0x27, 16, 2);
+
+// =====================================
+// LCD 2 - SOFTWARE I2C (A2, A3)
+// =====================================
+
+const int lcd2SDA = A2;
+const int lcd2SCL = A3;
+
+const byte LCD2_ADDR = 0x4E;
+const byte LCD_RS = 0;
+const byte LCD_EN = 2;
+const byte LCD_BL = 3;
+
+void releasePin(int pin) {
+  pinMode(pin, INPUT_PULLUP);
+}
+
+void lowPin(int pin) {
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, LOW);
+}
+
+void softStart() {
+  releasePin(lcd2SDA);
+  releasePin(lcd2SCL);
+  delayMicroseconds(5);
+  lowPin(lcd2SDA);
+  delayMicroseconds(5);
+  lowPin(lcd2SCL);
+}
+
+void softStop() {
+  lowPin(lcd2SDA);
+  releasePin(lcd2SCL);
+  delayMicroseconds(5);
+  releasePin(lcd2SDA);
+  delayMicroseconds(5);
+}
+
+void softWrite(byte data) {
+  for (int i = 7; i >= 0; i--) {
+    if (data & (1 << i)) {
+      releasePin(lcd2SDA);
+    } else {
+      lowPin(lcd2SDA);
+    }
+
+    releasePin(lcd2SCL);
+    delayMicroseconds(3);
+    lowPin(lcd2SCL);
+  }
+
+  releasePin(lcd2SDA);
+  releasePin(lcd2SCL);
+  delayMicroseconds(3);
+  lowPin(lcd2SCL);
+}
+
+void expanderWrite(byte data) {
+  softStart();
+  softWrite(LCD2_ADDR);
+  softWrite(data | (1 << LCD_BL));
+  softStop();
+}
+
+void lcd2Pulse(byte data) {
+  expanderWrite(data | (1 << LCD_EN));
+  delayMicroseconds(1);
+  expanderWrite(data & ~(1 << LCD_EN));
+  delayMicroseconds(50);
+}
+
+void lcd2Send(byte value, byte mode) {
+  byte data = (value & 0xF0) | (1 << LCD_BL) | mode;
+  expanderWrite(data);
+  lcd2Pulse(data);
+
+  data = ((value << 4) & 0xF0) | (1 << LCD_BL) | mode;
+  expanderWrite(data);
+  lcd2Pulse(data);
+}
+
+void lcd2Command(byte command) {
+  lcd2Send(command, 0);
+}
+
+void lcd2Init() {
+  delay(50);
+  lcd2Command(0x33);
+  lcd2Command(0x32);
+  lcd2Command(0x28);
+  lcd2Command(0x0C);
+  lcd2Command(0x06);
+  lcd2Command(0x01);
+  delay(5);
+}
+
+void lcd2SetCursor(byte col, byte row) {
+  byte rowOffsets[] = {0x00, 0x40};
+  lcd2Command(0x80 | (col + rowOffsets[row]));
+}
+
+void lcd2PrintLine(byte row, const char *text) {
+  lcd2SetCursor(0, row);
+
+  byte count = 0;
+
+  while (*text && count < 16) {
+    lcd2Send(*text++, 1);
+    count++;
+  }
+
+  while (count < 16) {
+    lcd2Send(' ', 1);
+    count++;
+  }
+}
+
+// =====================================
+// GARAGE SYSTEM
+// =====================================
+
+const int trigPin = 9;
+const int echoPin = 10;
+
+Servo gateServo;
+
+bool gateOpen = false;
+float distance = -1;
+
+// Garage cooldown timer
+unsigned long lastGarageOperation = 0;
+const unsigned long garageDelay = 3000;
+
+// =====================================
+// RAIN SYSTEM
+// =====================================
+
+const int rainSensor = A0;
+const int rainLed = 5;
+const int buzzerPin = 4;
+const int rainServoPin = 7;
+
+Servo rainServo;
+
+int rainValue = 0;
+bool rainDetected = false;
+
+// =====================================
+// LDR / ROOM LIGHTS
+// =====================================
+
+const int ldrPin = 8;
+const int roomLedPin = 3;
+
+int ldrValue = LOW;
+bool roomLightsOn = false;
+
+// =====================================
+// PIR MOTION SYSTEM
+// =====================================
+
+const int pirPin = 11;
+const int motionBuzzer = 12;
+
+unsigned long pirStartTime = 0;
+unsigned long motionHighTime = 0;
+unsigned long motionLowTime = 0;
+
+unsigned long motionAlarmStart = 0;
+
+bool pirReady = false;
+bool motionArmed = false;
+bool motionAlarm = false;
+bool motionBeepPlayed = false;
+
+const unsigned long pirWarmup = 30000;
+const unsigned long motionConfirmTime = 500;
+const unsigned long motionArmTime = 2000;
+
+const unsigned long motionBeepDuration = 2000;
+
+// =====================================
+// FLAME DETECTION - IR MODULE
+// =====================================
+
+const int flameSensor = A1;
+bool flameDetected = false;
+
+// =====================================
+// LCD DISPLAY CONTROL
+// =====================================
+
+byte normalPage = 0;
+unsigned long lastPageChange = 0;
+
+byte previousScreen = 255;
+
+// =====================================
+// SETUP
+// =====================================
+
+void setup() {
+
+  Serial.begin(9600);
+
+  // LCD 1
+  lcd1.init();
+  lcd1.backlight();
+
+  lcd1.setCursor(0, 0);
+  lcd1.print("SMART HOME");
+
+  lcd1.setCursor(0, 1);
+  lcd1.print("SYSTEM ACTIVE");
+
+  // LCD 2
+  lcd2Init();
+  lcd2PrintLine(0, "SENSOR MONITOR");
+  lcd2PrintLine(1, "INITIALIZING...");
+
+  // GARAGE
+  pinMode(trigPin, OUTPUT);
+  pinMode(echoPin, INPUT);
+
+  gateServo.attach(6);
+  gateServo.write(90);
+
+  // RAIN
+  pinMode(rainLed, OUTPUT);
+  pinMode(buzzerPin, OUTPUT);
+
+  rainServo.attach(rainServoPin);
+  rainServo.write(0);
+
+  digitalWrite(rainLed, LOW);
+  digitalWrite(buzzerPin, LOW);
+
+  // LDR + MOSFET
+  pinMode(ldrPin, INPUT);
+  pinMode(roomLedPin, OUTPUT);
+
+  digitalWrite(roomLedPin, LOW);
+
+  // PIR
+  pinMode(pirPin, INPUT);
+  pinMode(motionBuzzer, OUTPUT);
+
+  digitalWrite(motionBuzzer, LOW);
+
+  pirStartTime = millis();
+
+  // FLAME SENSOR
+  pinMode(flameSensor, INPUT);
+
+  Serial.println("SMART HOME SYSTEM STARTED");
+  Serial.println("PIR SENSOR WARMING UP...");
+}
+
+// =====================================
+// MAIN LOOP
+// =====================================
+
+void loop() {
+
+  unsigned long currentTime = millis();
+
+  // ===================================
+  // 1. GARAGE AUTOMATION WITH 3 SEC GAP
+  // ===================================
+
+  digitalWrite(trigPin, LOW);
+  delayMicroseconds(2);
+
+  digitalWrite(trigPin, HIGH);
+  delayMicroseconds(10);
+
+  digitalWrite(trigPin, LOW);
+
+  long duration = pulseIn(echoPin, HIGH, 30000);
+
+  if (duration > 0) {
+
+    distance = duration * 0.0343 / 2;
+
+    // Check cooldown before next operation
+    if (currentTime - lastGarageOperation >= garageDelay) {
+
+      // OPEN GATE
+      if (distance <= 15 && !gateOpen) {
+
+        gateServo.write(180);
+        gateOpen = true;
+
+        lastGarageOperation = currentTime;
+
+        Serial.println("GARAGE GATE OPEN");
+      }
+
+      // CLOSE GATE
+      else if (distance > 15 && gateOpen) {
+
+        gateServo.write(0);
+        gateOpen = false;
+
+        lastGarageOperation = currentTime;
+
+        Serial.println("GARAGE GATE CLOSED");
+      }
+    }
+  }
+
+  else {
+    distance = -1;
+    Serial.println("GARAGE: NO ECHO");
+  }
+
+  // ===================================
+  // 2. RAIN DETECTION
+  // ===================================
+
+  rainValue = analogRead(rainSensor);
+
+  rainDetected = (rainValue < 900);
+
+  if (rainDetected) {
+    digitalWrite(rainLed, HIGH);
+    rainServo.write(90);
+  }
+
+  else {
+    digitalWrite(rainLed, LOW);
+    rainServo.write(0);
+  }
+
+  // ===================================
+  // 3. LDR AUTOMATIC LIGHTING
+  // ===================================
+
+  ldrValue = digitalRead(ldrPin);
+
+  roomLightsOn = (ldrValue == HIGH);
+
+  digitalWrite(roomLedPin, roomLightsOn ? HIGH : LOW);
+
+  // ===================================
+  // 4. PIR MOTION DETECTION
+  // ===================================
+
+  int motionValue = digitalRead(pirPin);
+
+  if (!pirReady) {
+
+    digitalWrite(motionBuzzer, LOW);
+
+    if (currentTime - pirStartTime >= pirWarmup) {
+      pirReady = true;
+      motionLowTime = currentTime;
+    }
+  }
+
+  else {
+
+    if (!motionArmed) {
+
+      digitalWrite(motionBuzzer, LOW);
+
+      if (motionValue == LOW) {
+
+        if (currentTime - motionLowTime >= motionArmTime) {
+          motionArmed = true;
+        }
+
+      } else {
+        motionLowTime = currentTime;
+      }
+    }
+
+    else {
+
+      if (motionValue == HIGH) {
+
+        if (motionHighTime == 0) {
+          motionHighTime = currentTime;
+        }
+
+        if (currentTime - motionHighTime >= motionConfirmTime) {
+
+          motionAlarm = true;
+
+          if (!motionBeepPlayed) {
+
+            motionAlarmStart = currentTime;
+            motionBeepPlayed = true;
+
+            digitalWrite(motionBuzzer, HIGH);
+          }
+        }
+
+      } else {
+
+        motionHighTime = 0;
+        motionAlarm = false;
+
+        motionBeepPlayed = false;
+
+        digitalWrite(motionBuzzer, LOW);
+      }
+    }
+  }
+
+  // ===================================
+  // 5. MOTION BUZZER AUTO STOP
+  // ===================================
+
+  if (motionBeepPlayed &&
+      currentTime - motionAlarmStart >= motionBeepDuration) {
+
+    digitalWrite(motionBuzzer, LOW);
+  }
+
+  // ===================================
+  // 6. FLAME DETECTION
+  // ===================================
+
+  flameDetected = (digitalRead(flameSensor) == LOW);
+
+  // ===================================
+  // 7. SHARED RAIN + FLAME BUZZER
+  // ===================================
+
+  digitalWrite(buzzerPin,
+               (rainDetected || flameDetected) ? HIGH : LOW);
+
+  // ===================================
+  // 8. EVENT BASED LCD DISPLAY
+  // ===================================
+
+  byte activeScreen = 255;
+
+  // Priority 1: Motion
+  if (motionAlarm) {
+    activeScreen = 0;
+  }
+
+  // Priority 2: Flame
+  else if (flameDetected) {
+    activeScreen = 1;
+  }
+
+  // Priority 3: Rain
+  else if (rainDetected) {
+    activeScreen = 2;
+  }
+
+  // Priority 4: Garage open
+  else if (gateOpen) {
+    activeScreen = 3;
+  }
+
+  // Priority 5: Room lights OFF
+  else if (!roomLightsOn) {
+    activeScreen = 4;
+  }
+
+  // Normal sensor rotation
+  else {
+
+    if (currentTime - lastPageChange >= 2000) {
+
+      lastPageChange = currentTime;
+
+      normalPage++;
+
+      if (normalPage > 4) {
+        normalPage = 0;
+      }
+    }
+
+    activeScreen = normalPage + 5;
+  }
+
+  bool screenChanged = (activeScreen != previousScreen);
+
+  if (screenChanged) {
+    previousScreen = activeScreen;
+  }
+
+  char line2[17];
+
+  switch (activeScreen) {
+
+    // MOTION
+    case 0:
+
+      if (screenChanged) {
+        lcd2PrintLine(0, "MOTION DETECTED");
+        lcd2PrintLine(1, "ALERT!");
+      }
+
+      break;
+
+    // FLAME
+    case 1:
+
+      if (screenChanged) {
+        lcd2PrintLine(0, "FLAME SENSOR");
+        lcd2PrintLine(1, "FLAME DETECTED!");
+      }
+
+      break;
+
+    // RAIN
+    case 2:
+
+      if (screenChanged) {
+        lcd2PrintLine(0, "RAIN SENSOR");
+        lcd2PrintLine(1, "RAIN DETECTED!");
+      }
+
+      break;
+
+    // GARAGE OPEN
+    case 3:
+
+      if (screenChanged) {
+        lcd2PrintLine(0, "GARAGE: OPEN");
+      }
+
+      if (distance >= 0) {
+        snprintf(line2, sizeof(line2),
+                 "DIST: %d CM", (int)distance);
+      } else {
+        strcpy(line2, "NO ECHO");
+      }
+
+      lcd2PrintLine(1, line2);
+
+      break;
+
+    // ROOM LIGHTS OFF
+    case 4:
+
+      if (screenChanged) {
+        lcd2PrintLine(0, "LDR SENSOR");
+        lcd2PrintLine(1, "ROOM LIGHTS OFF");
+      }
+
+      break;
+
+    // NORMAL PAGE 1: GARAGE
+    case 5:
+
+      if (screenChanged) {
+        lcd2PrintLine(0, "GARAGE SYSTEM");
+      }
+
+      if (distance >= 0) {
+        snprintf(line2, sizeof(line2),
+                 "GATE:%s %dCM",
+                 gateOpen ? "OPEN" : "CLOSED",
+                 (int)distance);
+      } else {
+        strcpy(line2, gateOpen ? "GATE: OPEN" : "GATE: CLOSED");
+      }
+
+      lcd2PrintLine(1, line2);
+
+      break;
+
+    // NORMAL PAGE 2: RAIN
+    case 6:
+
+      if (screenChanged) {
+        lcd2PrintLine(0, "RAIN SENSOR");
+        lcd2PrintLine(1, "NO RAIN");
+      }
+
+      break;
+
+    // NORMAL PAGE 3: LDR
+    case 7:
+
+      if (screenChanged) {
+        lcd2PrintLine(0, "LDR SENSOR");
+
+        if (roomLightsOn) {
+          lcd2PrintLine(1, "DARK - LIGHT ON");
+        } else {
+          lcd2PrintLine(1, "BRIGHT - LIGHT OFF");
+        }
+      }
+
+      break;
+
+    // NORMAL PAGE 4: PIR
+    case 8:
+
+      if (screenChanged) {
+        lcd2PrintLine(0, "PIR MOTION");
+
+        if (!pirReady) {
+          lcd2PrintLine(1, "WARMING UP...");
+        }
+
+        else if (!motionArmed) {
+          lcd2PrintLine(1, "ARMING...");
+        }
+
+        else {
+          lcd2PrintLine(1, "NO MOTION");
+        }
+      }
+
+      break;
+
+    // NORMAL PAGE 5: FLAME
+    case 9:
+
+      if (screenChanged) {
+        lcd2PrintLine(0, "FLAME SENSOR");
+        lcd2PrintLine(1, "NO FLAME");
+      }
+
+      break;
+  }
+}
